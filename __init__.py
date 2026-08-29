@@ -1,5 +1,6 @@
 from .audio_material import AudioMaterialSplitter
 from .flac_to_wav import FLACToWAVFromPath
+from .video_frame_picker import VideoFramePicker
 from .video_extract import VideoExtractFramesAudio
 from .video_time_splitter import VideoTimeSplitter
 
@@ -8,6 +9,7 @@ NODE_CLASS_MAPPINGS = {
     "VideoExtractFramesAudio": VideoExtractFramesAudio,
     "AudioMaterialSplitter": AudioMaterialSplitter,
     "FLACToWAVFromPath": FLACToWAVFromPath,
+    "VideoFramePicker": VideoFramePicker,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -15,6 +17,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "VideoExtractFramesAudio": "视频首尾帧 + 音频分离",
     "AudioMaterialSplitter": "音频素材切分",
     "FLACToWAVFromPath": "FLAC 转 WAV（音频输入）",
+    "VideoFramePicker": "视频静态帧提取",
 }
 
 WEB_DIRECTORY = "./web"
