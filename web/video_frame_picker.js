@@ -1,232 +1,508 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 
-function targets(node) {
-    const result = new Set([String(node.id)]);
-    for (const output of node.outputs ?? []) for (const linkId of output.links ?? []) {
-        const link = node.graph?.links?.get?.(linkId) ?? node.graph?._links?.get?.(linkId) ?? node.graph?.links?.[linkId];
-        if (link?.target_id != null) result.add(String(link.target_id));
+const CONTROLS_HEIGHT = 126;
+const MIN_SYSTEM_PREVIEW_HEIGHT = 96;
+const MIN_NODE_WIDTH = 520;
+const COMPACT_FALLBACK_HEIGHT = 920;
+const LAYOUT_MARKER = "video_frame_picker_system_preview_v4";
+
+function downstreamTargets(node) {
+    const ids = new Set([String(node.id)]);
+    for (const output of node.outputs ?? []) {
+        for (const linkId of output.links ?? []) {
+            const link = node.graph?.links?.get?.(linkId)
+                ?? node.graph?._links?.get?.(linkId)
+                ?? node.graph?.links?.[linkId];
+            if (link?.target_id != null) ids.add(String(link.target_id));
+        }
     }
-    return [...result];
+    return [...ids];
+}
+
+function defer(callback) {
+    queueMicrotask(callback);
+    requestAnimationFrame(() => {
+        callback();
+        requestAnimationFrame(callback);
+    });
+    setTimeout(callback, 120);
 }
 
 app.registerExtension({
-    name: "VideoAudioTools.VideoFramePicker",
+    name: "VideoAudioTools.VideoFramePicker.system-preview",
+
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "VideoFramePicker") return;
-        const previous = nodeType.prototype.onNodeCreated;
-        const previousConfigure = nodeType.prototype.onConfigure;
-        const previousRemoved = nodeType.prototype.onRemoved;
+
+        const originalCreated = nodeType.prototype.onNodeCreated;
+        const originalConfigure = nodeType.prototype.onConfigure;
+        const originalSerialize = nodeType.prototype.onSerialize;
+        const originalRemoved = nodeType.prototype.onRemoved;
 
         nodeType.prototype.onConfigure = function () {
-            previousConfigure?.apply(this, arguments);
-            requestAnimationFrame(() => this.__videoFrameFitNode?.());
+            const saved = arguments[0];
+            originalConfigure?.apply(this, arguments);
+            this.__vfpKeepSavedHeight = saved?.properties?.[LAYOUT_MARKER] === true;
+            if (!this.__vfpKeepSavedHeight) defer(() => this.__vfpFitCompact?.());
+        };
+
+        nodeType.prototype.onSerialize = function (data) {
+            originalSerialize?.apply(this, arguments);
+            this.properties ??= {};
+            this.properties[LAYOUT_MARKER] = true;
+            data.properties ??= {};
+            data.properties[LAYOUT_MARKER] = true;
         };
 
         nodeType.prototype.onRemoved = function () {
-            this.__videoFrameCleanup?.();
-            previousRemoved?.apply(this, arguments);
+            this.__vfpCleanup?.();
+            originalRemoved?.apply(this, arguments);
         };
 
         nodeType.prototype.onNodeCreated = function () {
-            previous?.apply(this, arguments);
-            const videoWidget = this.widgets?.find((item) => item.name === "video");
-            const frameWidget = this.widgets?.find((item) => item.name === "frame_index");
-            this.properties ??= {};
+            originalCreated?.apply(this, arguments);
+            if (this.__vfpInstalled) return;
+            this.__vfpInstalled = true;
 
-            const container = document.createElement("div");
-            Object.assign(container.style, {
-                width: "100%", height: "560px", minHeight: "470px", display: "flex",
-                flexDirection: "column", gap: "6px", boxSizing: "border-box", padding: "2px 0",
-            });
-            container.onpointerdown = (event) => event.stopPropagation();
+            const node = this;
+            const videoWidget = node.widgets?.find((item) => item.name === "video");
+            const frameWidget = node.widgets?.find((item) => item.name === "frame_index");
+            const upstreamVideoInput = node.inputs?.find((item) => item.name === "video_input");
+            if (upstreamVideoInput) {
+                upstreamVideoInput.label = "上游视频（优先）";
+                upstreamVideoInput.localized_name = "上游视频（优先）";
+            }
 
-            const player = document.createElement("video");
-            Object.assign(player, { muted: true, preload: "auto", playsInline: true, controls: true });
-            Object.assign(player.style, {
-                width: "100%", minHeight: "140px", flex: "1 1 190px", objectFit: "contain",
-                background: "#080a0c", border: "1px solid var(--border-color, #555)",
-                borderRadius: "6px", boxSizing: "border-box",
+            const controls = document.createElement("div");
+            Object.assign(controls.style, {
+                width: "100%",
+                height: `${CONTROLS_HEIGHT}px`,
+                minHeight: `${CONTROLS_HEIGHT}px`,
+                maxHeight: `${CONTROLS_HEIGHT}px`,
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+                padding: "2px 0",
+                boxSizing: "border-box",
+                overflow: "hidden",
             });
+            controls.addEventListener("pointerdown", (event) => event.stopPropagation());
 
             const status = document.createElement("div");
             status.textContent = "请选择或上传视频";
             Object.assign(status.style, {
-                height: "24px", flex: "0 0 24px", textAlign: "center", lineHeight: "24px",
-                color: "var(--input-text, #ddd)", fontVariantNumeric: "tabular-nums",
+                height: "24px",
+                flex: "0 0 24px",
+                lineHeight: "24px",
+                textAlign: "center",
+                color: "var(--input-text, #ddd)",
+                fontVariantNumeric: "tabular-nums",
+                whiteSpace: "nowrap",
             });
+
             const slider = document.createElement("input");
-            Object.assign(slider, { type: "range", min: "0", max: "0", step: "1", value: "0", disabled: true });
-            Object.assign(slider.style, { width: "100%", height: "24px", flex: "0 0 24px", cursor: "pointer" });
-
-            const submit = document.createElement("button");
-            submit.textContent = "提取当前帧并推送下游";
-            Object.assign(submit.style, {
-                width: "100%", height: "36px", flex: "0 0 36px", border: "1px solid #ef6b6b",
-                borderRadius: "6px", background: "#b83232", color: "#fff", fontWeight: "700", cursor: "pointer",
+            slider.type = "range";
+            slider.min = "0";
+            slider.max = "0";
+            slider.step = "1";
+            slider.value = "0";
+            slider.disabled = true;
+            Object.assign(slider.style, {
+                width: "100%",
+                height: "24px",
+                flex: "0 0 24px",
+                cursor: "pointer",
+                boxSizing: "border-box",
             });
 
-            container.append(player, status, slider, submit);
-            const widget = this.addDOMWidget("视频帧预览", "video-frame-picker", container, {
-                serialize: false, getMinHeight: () => 560, getMaxHeight: () => 560,
+            const extractButton = document.createElement("button");
+            extractButton.textContent = "提取当前帧并推送下游";
+            Object.assign(extractButton.style, {
+                width: "100%",
+                height: "38px",
+                flex: "0 0 38px",
+                border: "1px solid #5b9fac",
+                borderRadius: "6px",
+                background: "#285f6b",
+                color: "#eefbfd",
+                fontWeight: "700",
+                cursor: "pointer",
             });
-            widget.serialize = false;
-            widget.options ??= {};
-            widget.options.serialize = false;
-            widget.computeLayoutSize = () => ({ minHeight: 560, maxHeight: 560, minWidth: 0 });
-            widget.computeSize = (width) => [width, 560];
+            extractButton.addEventListener("pointerenter", () => {
+                if (!extractButton.disabled) extractButton.style.background = "#327685";
+            });
+            extractButton.addEventListener("pointerleave", () => {
+                extractButton.style.background = "#285f6b";
+            });
 
-            const hideBuiltInVideoPreview = () => {
-                if (this.videoContainer && this.videoContainer !== container) this.videoContainer.style.display = "none";
-                for (const item of this.widgets || []) {
-                    if (item === widget || item.type !== "video") continue;
-                    item.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0 });
-                    item.computeSize = () => [0, -4];
-                    if (item.element instanceof HTMLElement) item.element.style.display = "none";
-                }
-            };
+            const resizeHandle = document.createElement("div");
+            resizeHandle.title = "上下拖动调整节点高度";
+            Object.assign(resizeHandle.style, {
+                width: "100%",
+                height: "14px",
+                flex: "0 0 14px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "2px",
+                cursor: "ns-resize",
+                touchAction: "none",
+                userSelect: "none",
+                borderRadius: "4px",
+            });
+            for (const width of [42, 32, 22]) {
+                const line = document.createElement("span");
+                Object.assign(line.style, {
+                    width: `${width}px`,
+                    height: "2px",
+                    flex: "0 0 2px",
+                    borderRadius: "99px",
+                    background: "#7698a0",
+                    pointerEvents: "none",
+                });
+                resizeHandle.append(line);
+            }
 
+            controls.append(status, slider, extractButton, resizeHandle);
+
+            const controlsWidget = node.addDOMWidget(
+                "视频帧控制",
+                "video-frame-controls",
+                controls,
+                { serialize: false, hideOnZoom: false },
+            );
+            controlsWidget.serialize = false;
+            controlsWidget.computeSize = (width) => [width, CONTROLS_HEIGHT];
+
+            let systemPreviewWidget = node.widgets?.find((item) => item.name === "video-preview") ?? null;
+            let systemVideo = null;
+            let videoEvents = null;
+            let containerObserver = null;
+            let frameCallback = null;
             let fps = 0;
             let frameCount = 0;
-            let currentFrame = -1;
-            let loadToken = 0;
-            let liveFrameHandle = null;
-            let removed = false;
+            let selectedFrame = 0;
+            let infoVersion = 0;
+            let disposed = false;
 
-            const clampFrame = (value) => frameCount > 0
-                ? Math.min(Math.max(Math.round(Number(value) || 0), 0), frameCount - 1)
-                : 0;
-            const paintStatus = (frame) => {
+            const moveSystemPreviewAboveControls = () => {
+                if (!systemPreviewWidget || !node.widgets) return;
+                const previewIndex = node.widgets.indexOf(systemPreviewWidget);
+                const controlsIndex = node.widgets.indexOf(controlsWidget);
+                if (previewIndex < 0 || controlsIndex < 0 || previewIndex < controlsIndex) return;
+                node.widgets.splice(previewIndex, 1);
+                node.widgets.splice(controlsIndex, 0, systemPreviewWidget);
+            };
+
+            const relaxSystemPreviewMinimum = () => {
+                if (!systemPreviewWidget) return;
+                try {
+                    delete systemPreviewWidget.computeSize;
+                } catch {
+                    systemPreviewWidget.computeSize = undefined;
+                }
+                systemPreviewWidget.computeLayoutSize = () => ({
+                    minHeight: MIN_SYSTEM_PREVIEW_HEIGHT,
+                    minWidth: 0,
+                });
+                const container = systemPreviewWidget.element ?? node.videoContainer;
+                if (container instanceof HTMLElement) {
+                    container.style.minHeight = "0";
+                    container.style.height = "100%";
+                    container.style.overflow = "hidden";
+                    const previewVideo = container.querySelector("video");
+                    if (previewVideo instanceof HTMLVideoElement) {
+                        previewVideo.style.width = "100%";
+                        previewVideo.style.height = "100%";
+                        previewVideo.style.objectFit = "contain";
+                    }
+                }
+            };
+
+            const fitCompact = () => {
+                if (disposed || node.__vfpKeepSavedHeight) return;
+                relaxSystemPreviewMinimum();
+                moveSystemPreviewAboveControls();
+                const width = Math.max(MIN_NODE_WIDTH, Number(node.size?.[0]) || MIN_NODE_WIDTH);
+
+                // Start below the minimum so LiteGraph grows the node to the exact
+                // sum of its native widgets, the system preview and our controls.
+                node.setSize([width, 100]);
+                if (node.graph) node.arrange?.();
+
+                const controlsTop = Number(controlsWidget.y);
+                const controlsSize = Number(controlsWidget.computedHeight);
+                const bottom = Number.isFinite(controlsTop) && controlsTop > 0
+                    ? controlsTop + Math.max(CONTROLS_HEIGHT + 4, controlsSize || 0) + 16
+                    : Number(node.computeSize?.()?.[1]) || COMPACT_FALLBACK_HEIGHT;
+                node.setSize([width, Math.max(COMPACT_FALLBACK_HEIGHT, Math.ceil(bottom))]);
+                node.graph?.setDirtyCanvas?.(true, true);
+            };
+            node.__vfpFitCompact = fitCompact;
+
+            let resizeDrag = null;
+            const finishResize = (event) => {
+                if (!resizeDrag || event.pointerId !== resizeDrag.pointerId) return;
+                resizeHandle.releasePointerCapture?.(event.pointerId);
+                resizeHandle.style.background = "transparent";
+                resizeDrag = null;
+            };
+            resizeHandle.addEventListener("pointerdown", (event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const bounds = controls.getBoundingClientRect();
+                const scale = controls.offsetHeight > 0 ? bounds.height / controls.offsetHeight : 1;
+                resizeDrag = {
+                    pointerId: event.pointerId,
+                    startY: event.clientY,
+                    startHeight: Number(node.size?.[1]) || COMPACT_FALLBACK_HEIGHT,
+                    scale: Math.max(0.1, scale || 1),
+                    minHeight: 300,
+                };
+                node.__vfpKeepSavedHeight = true;
+                resizeHandle.setPointerCapture?.(event.pointerId);
+                resizeHandle.style.background = "rgba(91, 159, 172, 0.18)";
+            });
+            resizeHandle.addEventListener("pointermove", (event) => {
+                if (!resizeDrag || event.pointerId !== resizeDrag.pointerId) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const delta = (event.clientY - resizeDrag.startY) / resizeDrag.scale;
+                const height = Math.max(resizeDrag.minHeight, Math.round(resizeDrag.startHeight + delta));
+                node.setSize([node.size[0], height]);
+                node.graph?.setDirtyCanvas?.(true, true);
+            });
+            resizeHandle.addEventListener("pointerup", finishResize);
+            resizeHandle.addEventListener("pointercancel", finishResize);
+
+            const clampFrame = (value) => {
+                if (frameCount <= 0) return 0;
+                return Math.min(Math.max(Math.round(Number(value) || 0), 0), frameCount - 1);
+            };
+
+            const updateStatus = () => {
+                const frameLabel = Number(frameWidget?.value) === -1
+                    ? `-1（末帧 ${selectedFrame}）`
+                    : String(selectedFrame);
                 status.textContent = frameCount > 0
-                    ? `frame_index：${frame} / ${frameCount - 1} · 共 ${frameCount} 帧 · ${fps.toFixed(1)}`
+                    ? `frame_index：${frameLabel} / ${frameCount - 1} · 共 ${frameCount} 帧 · ${fps.toFixed(1)}`
                     : "请选择或上传视频";
             };
-            const updateFrame = (value, seekVideo = false) => {
-                if (!fps || !frameCount) return 0;
-                const frame = clampFrame(value);
-                const changed = frame !== currentFrame || Number(frameWidget?.value) !== frame;
-                currentFrame = frame;
-                slider.value = String(frame);
-                if (frameWidget) frameWidget.value = frame;
-                paintStatus(frame);
-                if (seekVideo && player.readyState >= 1) {
-                    const finalTime = Number.isFinite(player.duration) ? Math.max(0, player.duration - 0.001) : frame / fps;
-                    const time = Math.min(frame / fps, finalTime);
-                    if (Math.abs(player.currentTime - time) > 0.0001) player.currentTime = time;
+
+            const selectFrame = (value, seekVideo = false) => {
+                if (frameCount <= 0 || fps <= 0) return 0;
+                const useLastFrame = Number(value) === -1;
+                selectedFrame = useLastFrame ? frameCount - 1 : clampFrame(value);
+                slider.value = String(selectedFrame);
+                if (frameWidget) frameWidget.value = useLastFrame ? -1 : selectedFrame;
+                updateStatus();
+
+                if (seekVideo && systemVideo?.readyState >= 1) {
+                    const requestedTime = selectedFrame / fps;
+                    const endTime = Number.isFinite(systemVideo.duration)
+                        ? Math.max(0, systemVideo.duration - 0.001)
+                        : requestedTime;
+                    const time = Math.min(requestedTime, endTime);
+                    if (Math.abs(systemVideo.currentTime - time) > 0.0001) {
+                        systemVideo.currentTime = time;
+                    }
                 }
-                if (changed) this.setDirtyCanvas?.(true, true);
-                return frame;
-            };
-            const syncFromVideo = (time = player.currentTime) => {
-                if (!fps || !frameCount) return;
-                updateFrame(Math.round(Math.max(0, Number(time) || 0) * fps), false);
+                node.setDirtyCanvas?.(true, true);
+                return selectedFrame;
             };
 
-            const stopLivePreview = () => {
-                if (liveFrameHandle != null && player.cancelVideoFrameCallback) player.cancelVideoFrameCallback(liveFrameHandle);
-                liveFrameHandle = null;
+            const syncFromSystemVideo = (time = systemVideo?.currentTime ?? 0) => {
+                if (fps <= 0 || frameCount <= 0) return;
+                const keepLastFrame = Number(frameWidget?.value) === -1;
+                selectedFrame = clampFrame(Math.round(Math.max(0, Number(time) || 0) * fps));
+                slider.value = String(selectedFrame);
+                if (frameWidget && !keepLastFrame) frameWidget.value = selectedFrame;
+                updateStatus();
+                node.setDirtyCanvas?.(true, true);
             };
-            const scheduleLivePreview = () => {
-                if (removed || player.paused || player.ended || !player.requestVideoFrameCallback || liveFrameHandle != null) return;
-                liveFrameHandle = player.requestVideoFrameCallback((_now, metadata) => {
-                    liveFrameHandle = null;
-                    syncFromVideo(metadata?.mediaTime ?? player.currentTime);
-                    scheduleLivePreview();
+
+            const stopFrameLoop = () => {
+                if (frameCallback != null && systemVideo?.cancelVideoFrameCallback) {
+                    systemVideo.cancelVideoFrameCallback(frameCallback);
+                }
+                frameCallback = null;
+            };
+
+            const startFrameLoop = () => {
+                if (
+                    disposed
+                    || !systemVideo
+                    || systemVideo.paused
+                    || systemVideo.ended
+                    || !systemVideo.requestVideoFrameCallback
+                    || frameCallback != null
+                ) return;
+                frameCallback = systemVideo.requestVideoFrameCallback((_now, metadata) => {
+                    frameCallback = null;
+                    syncFromSystemVideo(metadata?.mediaTime ?? systemVideo.currentTime);
+                    startFrameLoop();
                 });
             };
 
-            const load = async (filename) => {
-                const token = ++loadToken;
+            const bindSystemVideo = () => {
+                const candidate = node.videoContainer?.querySelector?.("video")
+                    ?? systemPreviewWidget?.element?.querySelector?.("video")
+                    ?? null;
+                if (!candidate || candidate === systemVideo) return;
+
+                stopFrameLoop();
+                videoEvents?.abort();
+                videoEvents = new AbortController();
+                systemVideo = candidate;
+                const { signal } = videoEvents;
+
+                systemVideo.addEventListener("loadedmetadata", () => {
+                    selectFrame(frameWidget?.value ?? selectedFrame, true);
+                }, { signal });
+                systemVideo.addEventListener("loadeddata", () => syncFromSystemVideo(), { signal });
+                systemVideo.addEventListener("seeking", () => syncFromSystemVideo(), { signal });
+                systemVideo.addEventListener("seeked", () => syncFromSystemVideo(), { signal });
+                systemVideo.addEventListener("timeupdate", () => syncFromSystemVideo(), { signal });
+                systemVideo.addEventListener("play", startFrameLoop, { signal });
+                systemVideo.addEventListener("pause", () => {
+                    stopFrameLoop();
+                    syncFromSystemVideo();
+                }, { signal });
+                systemVideo.addEventListener("ended", () => {
+                    stopFrameLoop();
+                    syncFromSystemVideo();
+                }, { signal });
+
+                if (systemVideo.readyState >= 1) {
+                    selectFrame(frameWidget?.value ?? selectedFrame, true);
+                }
+            };
+
+            const watchSystemPreview = (widget) => {
+                if (!widget) return;
+                systemPreviewWidget = widget;
+                moveSystemPreviewAboveControls();
+
+                const container = widget.element ?? node.videoContainer;
+                containerObserver?.disconnect();
+                if (container instanceof HTMLElement) {
+                    containerObserver = new MutationObserver(bindSystemVideo);
+                    containerObserver.observe(container, { childList: true, subtree: true });
+                }
+                defer(() => {
+                    relaxSystemPreviewMinimum();
+                    bindSystemVideo();
+                    fitCompact();
+                });
+            };
+
+            const originalAddDOMWidget = node.addDOMWidget;
+            node.addDOMWidget = function (name, type, element, options) {
+                const added = originalAddDOMWidget.call(this, name, type, element, options);
+                if (name === "video-preview" || type === "video") {
+                    watchSystemPreview(added);
+                }
+                return added;
+            };
+
+            if (systemPreviewWidget) watchSystemPreview(systemPreviewWidget);
+
+            const loadVideoInfo = async (filename) => {
+                const version = ++infoVersion;
                 const name = String(filename ?? "").trim();
-                stopLivePreview();
-                player.pause();
-                fps = 0; frameCount = 0; currentFrame = -1;
-                slider.disabled = true; slider.max = "0"; slider.value = "0";
+                fps = 0;
+                frameCount = 0;
+                selectedFrame = 0;
+                slider.disabled = true;
+                slider.max = "0";
+                slider.value = "0";
+
                 if (!name) {
-                    player.removeAttribute("src"); player.load();
-                    status.textContent = "请选择或上传视频";
+                    updateStatus();
                     return;
                 }
+
                 status.textContent = "正在读取视频信息…";
                 try {
-                    const response = await api.fetchApi(`/video_audio_tools/video_info?${new URLSearchParams({ filename: name })}`);
-                    const data = await response.json();
-                    if (!response.ok) throw new Error(data.error || "无法读取视频");
-                    if (token !== loadToken || removed) return;
-                    fps = Number(data.fps);
-                    frameCount = Number(data.frame_count);
+                    const query = new URLSearchParams({ filename: name });
+                    const response = await api.fetchApi(`/video_audio_tools/video_info?${query}`);
+                    const info = await response.json();
+                    if (!response.ok) throw new Error(info.error || "无法读取视频");
+                    if (disposed || version !== infoVersion) return;
+
+                    fps = Number(info.fps);
+                    frameCount = Number(info.frame_count);
                     slider.max = String(Math.max(0, frameCount - 1));
                     slider.disabled = false;
-                    player.src = api.apiURL(`/view?${new URLSearchParams({ filename: name, type: "input" })}`);
-                    player.load();
-                    updateFrame(frameWidget?.value ?? 0, false);
-                    setTimeout(hideBuiltInVideoPreview, 0);
+                    selectFrame(frameWidget?.value ?? 0, true);
+                    defer(bindSystemVideo);
                 } catch (error) {
-                    if (token !== loadToken || removed) return;
-                    console.error("Video frame preview failed", error);
-                    status.textContent = error.message || "视频读取失败";
+                    if (disposed || version !== infoVersion) return;
+                    console.error("VideoFramePicker: failed to read video info", error);
+                    status.textContent = error?.message || "视频读取失败";
                 }
             };
 
-            slider.oninput = () => updateFrame(slider.value, true);
-            player.onloadedmetadata = () => updateFrame(frameWidget?.value ?? slider.value, true);
-            player.onloadeddata = () => { syncFromVideo(player.currentTime); hideBuiltInVideoPreview(); };
-            player.onseeking = () => syncFromVideo(player.currentTime);
-            player.onseeked = () => syncFromVideo(player.currentTime);
-            player.ontimeupdate = () => syncFromVideo(player.currentTime);
-            player.onplay = scheduleLivePreview;
-            player.onpause = () => { stopLivePreview(); syncFromVideo(player.currentTime); };
-            player.onended = () => { stopLivePreview(); syncFromVideo(player.currentTime); };
+            slider.addEventListener("input", () => selectFrame(slider.value, true));
 
-            if (videoWidget) { const callback = videoWidget.callback; videoWidget.callback = function (value) { callback?.apply(this, arguments); load(value); }; }
-            if (frameWidget) { const callback = frameWidget.callback; frameWidget.callback = function (value) { callback?.apply(this, arguments); updateFrame(value, true); }; }
+            if (videoWidget) {
+                const callback = videoWidget.callback;
+                videoWidget.callback = function (value) {
+                    callback?.apply(this, arguments);
+                    loadVideoInfo(value);
+                    defer(bindSystemVideo);
+                };
+            }
 
-            submit.onclick = async () => {
-                if (this.__videoFrameSubmitting || !frameCount) return;
-                this.__videoFrameSubmitting = true;
-                submit.disabled = true;
-                submit.style.opacity = "0.7";
-                const selected = updateFrame(currentFrame < 0 ? frameWidget?.value ?? 0 : currentFrame, false);
-                submit.textContent = `正在提取第 ${selected} 帧…`;
+            if (frameWidget) {
+                const callback = frameWidget.callback;
+                frameWidget.callback = function (value) {
+                    callback?.apply(this, arguments);
+                    selectFrame(value, true);
+                };
+            }
+
+            extractButton.addEventListener("click", async () => {
+                if (node.__vfpSubmitting || frameCount <= 0) return;
+                node.__vfpSubmitting = true;
+                extractButton.disabled = true;
+                extractButton.style.opacity = "0.7";
+                const useLastFrame = Number(frameWidget?.value) === -1;
+                const frame = selectFrame(useLastFrame ? -1 : selectedFrame, false);
+                extractButton.textContent = useLastFrame ? "正在提取最后一帧…" : `正在提取第 ${frame} 帧…`;
+
                 try {
-                    await app.queuePrompt(0, 1, targets(this));
-                    submit.textContent = `已推送第 ${selected} 帧`;
+                    await app.queuePrompt(0, 1, downstreamTargets(node));
+                    extractButton.textContent = `已推送第 ${frame} 帧`;
                 } catch (error) {
-                    console.error("Video frame extraction failed", error);
-                    submit.textContent = "提取失败";
+                    console.error("VideoFramePicker: extraction failed", error);
+                    extractButton.textContent = "提取失败";
                 } finally {
-                    submit.disabled = false;
-                    submit.style.opacity = "1";
-                    this.__videoFrameSubmitting = false;
-                    setTimeout(() => { submit.textContent = "提取当前帧并推送下游"; }, 1500);
+                    node.__vfpSubmitting = false;
+                    extractButton.disabled = false;
+                    extractButton.style.opacity = "1";
+                    setTimeout(() => {
+                        extractButton.textContent = "提取当前帧并推送下游";
+                    }, 1500);
                 }
+            });
+
+            node.__vfpCleanup = () => {
+                disposed = true;
+                ++infoVersion;
+                stopFrameLoop();
+                videoEvents?.abort();
+                containerObserver?.disconnect();
+                resizeDrag = null;
+                node.addDOMWidget = originalAddDOMWidget;
+                node.__vfpInstalled = false;
             };
 
-            this.__videoFrameCleanup = () => {
-                removed = true;
-                ++loadToken;
-                stopLivePreview();
-                player.pause();
-                player.removeAttribute("src");
-                player.load();
-            };
-
-            const fitNodeToContent = () => {
-                if (this.graph) this.arrange?.();
-                const widgetTop = Math.max(0, Number(widget.y) || 0);
-                const widgetHeight = Math.max(560, Number(widget.computedHeight) || 0);
-                const fittedHeight = Math.ceil(widgetTop + widgetHeight + 8);
-                this.setSize([Math.max(this.size[0], 520), fittedHeight]);
-                this.graph?.setDirtyCanvas?.(true, true);
-            };
-            this.__videoFrameFitNode = fitNodeToContent;
-            fitNodeToContent();
-            setTimeout(() => {
-                hideBuiltInVideoPreview();
-                fitNodeToContent();
-                requestAnimationFrame(fitNodeToContent);
-                load(videoWidget?.value);
-            }, 0);
+            defer(fitCompact);
+            setTimeout(() => loadVideoInfo(videoWidget?.value), 0);
         };
     },
 });
