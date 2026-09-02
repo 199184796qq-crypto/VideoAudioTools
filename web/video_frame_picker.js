@@ -15,13 +15,7 @@ app.registerExtension({
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "VideoFramePicker") return;
         const previous = nodeType.prototype.onNodeCreated;
-        const previousResize = nodeType.prototype.onResize;
         const previousRemoved = nodeType.prototype.onRemoved;
-
-        nodeType.prototype.onResize = function (size) {
-            previousResize?.call(this, size);
-            requestAnimationFrame(() => this.__videoFrameRenderPreview?.());
-        };
 
         nodeType.prototype.onRemoved = function () {
             this.__videoFrameCleanup?.();
@@ -40,27 +34,6 @@ app.registerExtension({
                 flexDirection: "column", gap: "6px", boxSizing: "border-box", padding: "2px 0",
             });
             container.onpointerdown = (event) => event.stopPropagation();
-
-            const stage = document.createElement("div");
-            Object.assign(stage.style, {
-                width: "100%", minHeight: "90px", flex: "0 0 180px", display: "flex",
-                alignItems: "center", justifyContent: "center", overflow: "hidden", background: "#0d0f11",
-                border: "1px solid var(--border-color, #555)", borderRadius: "6px", boxSizing: "border-box",
-            });
-            const canvas = document.createElement("canvas");
-            Object.assign(canvas.style, { display: "block", maxWidth: "100%", maxHeight: "100%" });
-            stage.append(canvas);
-
-            const resizeHandle = document.createElement("div");
-            resizeHandle.title = "上下拖动，调整上方静态帧预览大小";
-            Object.assign(resizeHandle.style, {
-                height: "12px", flex: "0 0 12px", display: "flex", alignItems: "center",
-                justifyContent: "center", cursor: "ns-resize", touchAction: "none", userSelect: "none",
-                borderRadius: "5px", background: "#1c2429",
-            });
-            const resizeGrip = document.createElement("span");
-            Object.assign(resizeGrip.style, { width: "72px", height: "3px", borderRadius: "99px", background: "#718089" });
-            resizeHandle.append(resizeGrip);
 
             const player = document.createElement("video");
             Object.assign(player, { muted: true, preload: "auto", playsInline: true, controls: true });
@@ -87,13 +60,15 @@ app.registerExtension({
                 borderRadius: "6px", background: "#b83232", color: "#fff", fontWeight: "700", cursor: "pointer",
             });
 
-            container.append(stage, resizeHandle, player, status, slider, submit);
+            container.append(player, status, slider, submit);
             const widget = this.addDOMWidget("视频帧预览", "video-frame-picker", container, {
-                serialize: false, getMinHeight: () => 470, getHeight: () => 560,
+                serialize: false, getMinHeight: () => 560, getMaxHeight: () => 560,
             });
             widget.serialize = false;
             widget.options ??= {};
             widget.options.serialize = false;
+            widget.computeLayoutSize = () => ({ minHeight: 560, maxHeight: 560, minWidth: 0 });
+            widget.computeSize = (width) => [width, 560];
 
             const hideBuiltInVideoPreview = () => {
                 if (this.videoContainer && this.videoContainer !== container) this.videoContainer.style.display = "none";
@@ -117,25 +92,9 @@ app.registerExtension({
                 : 0;
             const paintStatus = (frame) => {
                 status.textContent = frameCount > 0
-                    ? `frame_index：${frame} / ${frameCount - 1} · 共 ${frameCount} 帧 · ${fps.toFixed(3)} FPS`
+                    ? `frame_index：${frame} / ${frameCount - 1} · 共 ${frameCount} 帧 · ${fps.toFixed(1)}`
                     : "请选择或上传视频";
             };
-            const renderPreview = () => {
-                if (!player.videoWidth || !player.videoHeight || !stage.clientWidth || !stage.clientHeight) return;
-                const scale = Math.min(stage.clientWidth / player.videoWidth, stage.clientHeight / player.videoHeight);
-                const width = Math.max(1, Math.round(player.videoWidth * scale));
-                const height = Math.max(1, Math.round(player.videoHeight * scale));
-                const ratio = Math.min(2, Math.max(1, Number(window.devicePixelRatio) || 1));
-                canvas.style.width = `${width}px`;
-                canvas.style.height = `${height}px`;
-                canvas.width = Math.max(1, Math.round(width * ratio));
-                canvas.height = Math.max(1, Math.round(height * ratio));
-                const context = canvas.getContext("2d");
-                context?.setTransform(ratio, 0, 0, ratio, 0, 0);
-                context?.drawImage(player, 0, 0, width, height);
-            };
-            this.__videoFrameRenderPreview = renderPreview;
-
             const updateFrame = (value, seekVideo = false) => {
                 if (!fps || !frameCount) return 0;
                 const frame = clampFrame(value);
@@ -148,15 +107,13 @@ app.registerExtension({
                     const finalTime = Number.isFinite(player.duration) ? Math.max(0, player.duration - 0.001) : frame / fps;
                     const time = Math.min(frame / fps, finalTime);
                     if (Math.abs(player.currentTime - time) > 0.0001) player.currentTime = time;
-                    else renderPreview();
                 }
                 if (changed) this.setDirtyCanvas?.(true, true);
                 return frame;
             };
-            const syncFromVideo = (time = player.currentTime, draw = true) => {
+            const syncFromVideo = (time = player.currentTime) => {
                 if (!fps || !frameCount) return;
                 updateFrame(Math.round(Math.max(0, Number(time) || 0) * fps), false);
-                if (draw) renderPreview();
             };
 
             const stopLivePreview = () => {
@@ -167,49 +124,10 @@ app.registerExtension({
                 if (removed || player.paused || player.ended || !player.requestVideoFrameCallback || liveFrameHandle != null) return;
                 liveFrameHandle = player.requestVideoFrameCallback((_now, metadata) => {
                     liveFrameHandle = null;
-                    syncFromVideo(metadata?.mediaTime ?? player.currentTime, true);
+                    syncFromVideo(metadata?.mediaTime ?? player.currentTime);
                     scheduleLivePreview();
                 });
             };
-
-            const applyPreviewHeight = (value) => {
-                const available = Number(container.clientHeight) || 560;
-                const maximum = Math.max(120, Math.min(420, available - 250));
-                const height = Math.round(Math.min(maximum, Math.max(90, Number(value) || 180)));
-                stage.style.flexBasis = `${height}px`;
-                this.properties.video_frame_picker_preview_height = height;
-                requestAnimationFrame(renderPreview);
-                this.graph?.setDirtyCanvas?.(true, true);
-                return height;
-            };
-            let resizeDrag = null;
-            const finishResize = (event) => {
-                if (!resizeDrag || event.pointerId !== resizeDrag.pointerId) return;
-                resizeHandle.releasePointerCapture?.(event.pointerId);
-                resizeHandle.style.background = "#1c2429";
-                resizeGrip.style.background = "#718089";
-                resizeDrag = null;
-            };
-            resizeHandle.onpointerdown = (event) => {
-                if (event.button !== 0) return;
-                event.preventDefault(); event.stopPropagation();
-                const bounds = stage.getBoundingClientRect();
-                const scale = stage.offsetHeight > 0 ? bounds.height / stage.offsetHeight : 1;
-                resizeDrag = {
-                    pointerId: event.pointerId, startY: event.clientY,
-                    startHeight: stage.offsetHeight || 180, scale: Math.max(0.1, scale || 1),
-                };
-                resizeHandle.setPointerCapture?.(event.pointerId);
-                resizeHandle.style.background = "#25343b";
-                resizeGrip.style.background = "#9fd5e5";
-            };
-            resizeHandle.onpointermove = (event) => {
-                if (!resizeDrag || event.pointerId !== resizeDrag.pointerId) return;
-                event.preventDefault(); event.stopPropagation();
-                applyPreviewHeight(resizeDrag.startHeight + (event.clientY - resizeDrag.startY) / resizeDrag.scale);
-            };
-            resizeHandle.onpointerup = finishResize;
-            resizeHandle.onpointercancel = finishResize;
 
             const load = async (filename) => {
                 const token = ++loadToken;
@@ -220,7 +138,6 @@ app.registerExtension({
                 slider.disabled = true; slider.max = "0"; slider.value = "0";
                 if (!name) {
                     player.removeAttribute("src"); player.load();
-                    canvas.width = 1; canvas.height = 1;
                     status.textContent = "请选择或上传视频";
                     return;
                 }
@@ -247,13 +164,13 @@ app.registerExtension({
 
             slider.oninput = () => updateFrame(slider.value, true);
             player.onloadedmetadata = () => updateFrame(frameWidget?.value ?? slider.value, true);
-            player.onloadeddata = () => { syncFromVideo(player.currentTime, true); hideBuiltInVideoPreview(); };
-            player.onseeking = () => syncFromVideo(player.currentTime, false);
-            player.onseeked = () => syncFromVideo(player.currentTime, true);
-            player.ontimeupdate = () => syncFromVideo(player.currentTime, true);
+            player.onloadeddata = () => { syncFromVideo(player.currentTime); hideBuiltInVideoPreview(); };
+            player.onseeking = () => syncFromVideo(player.currentTime);
+            player.onseeked = () => syncFromVideo(player.currentTime);
+            player.ontimeupdate = () => syncFromVideo(player.currentTime);
             player.onplay = scheduleLivePreview;
-            player.onpause = () => { stopLivePreview(); syncFromVideo(player.currentTime, true); };
-            player.onended = () => { stopLivePreview(); syncFromVideo(player.currentTime, true); };
+            player.onpause = () => { stopLivePreview(); syncFromVideo(player.currentTime); };
+            player.onended = () => { stopLivePreview(); syncFromVideo(player.currentTime); };
 
             if (videoWidget) { const callback = videoWidget.callback; videoWidget.callback = function (value) { callback?.apply(this, arguments); load(value); }; }
             if (frameWidget) { const callback = frameWidget.callback; frameWidget.callback = function (value) { callback?.apply(this, arguments); updateFrame(value, true); }; }
@@ -283,16 +200,21 @@ app.registerExtension({
                 removed = true;
                 ++loadToken;
                 stopLivePreview();
-                resizeDrag = null;
                 player.pause();
                 player.removeAttribute("src");
                 player.load();
             };
 
-            this.setSize([Math.max(this.size[0], 520), Math.max(this.computeSize()[1], 650)]);
+            const fitNodeToContent = () => {
+                const computed = this.computeSize?.();
+                const fittedHeight = Math.max(650, Math.ceil(Number(computed?.[1]) || 650));
+                this.setSize([Math.max(this.size[0], 520), fittedHeight]);
+                this.graph?.setDirtyCanvas?.(true, true);
+            };
+            fitNodeToContent();
             setTimeout(() => {
-                applyPreviewHeight(this.properties?.video_frame_picker_preview_height ?? 180);
                 hideBuiltInVideoPreview();
+                fitNodeToContent();
                 load(videoWidget?.value);
             }, 0);
         };
