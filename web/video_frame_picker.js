@@ -15,7 +15,13 @@ app.registerExtension({
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "VideoFramePicker") return;
         const previous = nodeType.prototype.onNodeCreated;
+        const previousConfigure = nodeType.prototype.onConfigure;
         const previousRemoved = nodeType.prototype.onRemoved;
+
+        nodeType.prototype.onConfigure = function () {
+            previousConfigure?.apply(this, arguments);
+            requestAnimationFrame(() => this.__videoFrameFitNode?.());
+        };
 
         nodeType.prototype.onRemoved = function () {
             this.__videoFrameCleanup?.();
@@ -206,15 +212,19 @@ app.registerExtension({
             };
 
             const fitNodeToContent = () => {
-                const computed = this.computeSize?.();
-                const fittedHeight = Math.max(650, Math.ceil(Number(computed?.[1]) || 650));
+                if (this.graph) this.arrange?.();
+                const widgetTop = Math.max(0, Number(widget.y) || 0);
+                const widgetHeight = Math.max(560, Number(widget.computedHeight) || 0);
+                const fittedHeight = Math.ceil(widgetTop + widgetHeight + 8);
                 this.setSize([Math.max(this.size[0], 520), fittedHeight]);
                 this.graph?.setDirtyCanvas?.(true, true);
             };
+            this.__videoFrameFitNode = fitNodeToContent;
             fitNodeToContent();
             setTimeout(() => {
                 hideBuiltInVideoPreview();
                 fitNodeToContent();
+                requestAnimationFrame(fitNodeToContent);
                 load(videoWidget?.value);
             }, 0);
         };
