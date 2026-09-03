@@ -501,8 +501,9 @@ app.registerExtension({
                 const keepLastFrame = Number(frameWidget?.value) === -1;
                 selectFrame(keepLastFrame ? -1 : selectedFrame, false);
 
-                // The built-in handler creates/replaces the system video preview
-                // from the backend's `videos` result. Rebind after that DOM update.
+                // ComfyUI consumes the backend's `images + animated` result and
+                // then creates/replaces its built-in video element asynchronously.
+                // Rebind our frame controls after that DOM update.
                 defer(() => {
                     bindSystemVideo();
                     selectFrame(keepLastFrame ? -1 : selectedFrame, true);

@@ -4,6 +4,7 @@ import io
 import logging
 import os
 import shutil
+import uuid
 from pathlib import Path
 
 import cv2
@@ -167,27 +168,59 @@ def _preview_suffix(video, source):
     return ".mp4"
 
 
+def _file_sha1(path):
+    digest = hashlib.sha1()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _save_preview_file(video, preview_dir):
+    """Encode VIDEO objects that cannot expose a reusable stream source."""
+    save_to = getattr(video, "save_to", None)
+    if not callable(save_to):
+        return None
+
+    staging_path = preview_dir / f".upstream_{uuid.uuid4().hex}.mp4"
+    try:
+        # A real .mp4 path lets ComfyUI infer the container and enables mp4
+        # fast-start, unlike some VIDEO implementations writing to BytesIO.
+        save_to(str(staging_path))
+        if not staging_path.is_file() or staging_path.stat().st_size <= 0:
+            return None
+        filename = f"upstream_{_file_sha1(staging_path)[:20]}.mp4"
+        preview_path = preview_dir / filename
+        if preview_path.is_file():
+            staging_path.unlink()
+        else:
+            staging_path.replace(preview_path)
+        return filename
+    finally:
+        if staging_path.exists():
+            staging_path.unlink()
+
+
 def _preview_locator(video):
     """Expose the current upstream VIDEO through ComfyUI's normal preview route."""
     source = _upstream_stream_source(video)
-    if source is None:
-        return None
-
     preview_dir = Path(folder_paths.get_temp_directory()) / PREVIEW_SUBFOLDER
     preview_dir.mkdir(parents=True, exist_ok=True)
-    suffix = _preview_suffix(video, source)
 
     if isinstance(source, (str, os.PathLike)):
+        suffix = _preview_suffix(video, source)
         source_path = Path(source)
         if not source_path.is_file():
-            return None
-        stat = source_path.stat()
-        identity = f"{source_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
-        filename = f"upstream_{hashlib.sha1(identity).hexdigest()[:20]}{suffix}"
-        preview_path = preview_dir / filename
-        if not preview_path.is_file() or preview_path.stat().st_size != stat.st_size:
-            shutil.copy2(source_path, preview_path)
+            filename = _save_preview_file(video, preview_dir)
+        else:
+            stat = source_path.stat()
+            identity = f"{source_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+            filename = f"upstream_{hashlib.sha1(identity).hexdigest()[:20]}{suffix}"
+            preview_path = preview_dir / filename
+            if not preview_path.is_file() or preview_path.stat().st_size != stat.st_size:
+                shutil.copy2(source_path, preview_path)
     elif isinstance(source, io.BytesIO):
+        suffix = _preview_suffix(video, source)
         buffer = source.getbuffer()
         filename = f"upstream_{hashlib.sha1(buffer).hexdigest()[:20]}{suffix}"
         preview_path = preview_dir / filename
@@ -195,6 +228,9 @@ def _preview_locator(video):
             with preview_path.open("wb") as output:
                 output.write(buffer)
     else:
+        filename = _save_preview_file(video, preview_dir)
+
+    if not filename:
         return None
 
     return {
@@ -220,6 +256,11 @@ def _execution_result(result, info, preview=None):
         "uses_upstream": preview is not None,
     }]}
     if preview is not None:
+        # ComfyUI's preview store reads media locators from `images`; marking
+        # the item animated makes the built-in widget create a video player.
+        # Keep `videos` as a compatibility alias for older frontends.
+        ui["images"] = [preview]
+        ui["animated"] = [True]
         ui["videos"] = [preview]
     return {"ui": ui, "result": result}
 
