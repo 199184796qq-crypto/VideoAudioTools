@@ -1,5 +1,9 @@
 import asyncio
+import hashlib
+import io
+import logging
 import os
+import shutil
 from pathlib import Path
 
 import cv2
@@ -17,6 +21,8 @@ except Exception:
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+PREVIEW_SUBFOLDER = "video_audio_tools"
+LOGGER = logging.getLogger(__name__)
 
 
 def _input_videos():
@@ -93,8 +99,21 @@ def _extract_native_frame(video, frame_index):
     images = getattr(components, "images", None)
     if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[0] <= 0:
         return None
-    selected = _selected_frame(frame_index, int(images.shape[0]))
-    return images[selected:selected + 1], selected
+    frame_count = int(images.shape[0])
+    selected = _selected_frame(frame_index, frame_count)
+    frame_rate = getattr(components, "frame_rate", None)
+    try:
+        fps = float(frame_rate)
+    except (TypeError, ValueError, ZeroDivisionError):
+        fps = 0.0
+    if fps <= 0:
+        get_frame_rate = getattr(video, "get_frame_rate", None)
+        if callable(get_frame_rate):
+            try:
+                fps = float(get_frame_rate())
+            except (TypeError, ValueError, ZeroDivisionError):
+                fps = 0.0
+    return images[selected:selected + 1], selected, {"fps": fps, "frame_count": frame_count}
 
 
 def _extract_path_frame(path, frame_index):
@@ -102,6 +121,7 @@ def _extract_path_frame(path, frame_index):
     try:
         if not capture.isOpened():
             raise ValueError(f"无法打开视频：{path}")
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         selected = _selected_frame(frame_index, frame_count)
         capture.set(cv2.CAP_PROP_POS_FRAMES, selected)
@@ -112,7 +132,96 @@ def _extract_path_frame(path, frame_index):
         capture.release()
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     image = torch.from_numpy(rgb.astype(np.float32) / 255.0).unsqueeze(0)
-    return image, selected
+    return image, selected, {"fps": fps, "frame_count": frame_count}
+
+
+def _upstream_stream_source(video):
+    get_source = getattr(video, "get_stream_source", None)
+    if callable(get_source):
+        try:
+            return get_source()
+        except Exception:
+            pass
+    try:
+        path = _path_from_upstream(video)
+        return path if path is not None else None
+    except Exception:
+        return None
+
+
+def _preview_suffix(video, source):
+    if isinstance(source, (str, os.PathLike)):
+        suffix = Path(source).suffix.lower()
+        if suffix in VIDEO_EXTENSIONS:
+            return suffix
+    get_format = getattr(video, "get_container_format", None)
+    if callable(get_format):
+        try:
+            container = str(get_format()).split(",", 1)[0].lower()
+            container = {"matroska": "mkv", "quicktime": "mov"}.get(container, container)
+            suffix = f".{container}"
+            if suffix in VIDEO_EXTENSIONS:
+                return suffix
+        except Exception:
+            pass
+    return ".mp4"
+
+
+def _preview_locator(video):
+    """Expose the current upstream VIDEO through ComfyUI's normal preview route."""
+    source = _upstream_stream_source(video)
+    if source is None:
+        return None
+
+    preview_dir = Path(folder_paths.get_temp_directory()) / PREVIEW_SUBFOLDER
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    suffix = _preview_suffix(video, source)
+
+    if isinstance(source, (str, os.PathLike)):
+        source_path = Path(source)
+        if not source_path.is_file():
+            return None
+        stat = source_path.stat()
+        identity = f"{source_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+        filename = f"upstream_{hashlib.sha1(identity).hexdigest()[:20]}{suffix}"
+        preview_path = preview_dir / filename
+        if not preview_path.is_file() or preview_path.stat().st_size != stat.st_size:
+            shutil.copy2(source_path, preview_path)
+    elif isinstance(source, io.BytesIO):
+        buffer = source.getbuffer()
+        filename = f"upstream_{hashlib.sha1(buffer).hexdigest()[:20]}{suffix}"
+        preview_path = preview_dir / filename
+        if not preview_path.is_file() or preview_path.stat().st_size != len(buffer):
+            with preview_path.open("wb") as output:
+                output.write(buffer)
+    else:
+        return None
+
+    return {
+        "filename": filename,
+        "subfolder": PREVIEW_SUBFOLDER,
+        "type": "temp",
+    }
+
+
+def _safe_preview_locator(video):
+    try:
+        return _preview_locator(video)
+    except Exception as error:
+        LOGGER.warning("无法为上游视频生成节点预览：%s", error)
+        return None
+
+
+def _execution_result(result, info, preview=None):
+    ui = {"video_frame_picker": [{
+        "fps": float(info.get("fps", 0.0)),
+        "frame_count": int(info.get("frame_count", 0)),
+        "selected_frame": int(result[1]),
+        "uses_upstream": preview is not None,
+    }]}
+    if preview is not None:
+        ui["videos"] = [preview]
+    return {"ui": ui, "result": result}
 
 
 @PromptServer.instance.routes.get("/video_audio_tools/video_info")
@@ -145,9 +254,20 @@ class VideoFramePicker:
         if video_input is not None:
             native = _extract_native_frame(video_input, frame_index)
             if native is not None:
-                return native
+                image, selected, info = native
+                return _execution_result(
+                    (image, selected),
+                    info,
+                    _safe_preview_locator(video_input),
+                )
             upstream_path = _path_from_upstream(video_input)
             if upstream_path is None:
                 raise TypeError("上游 VIDEO 无法读取；请连接标准 ComfyUI VIDEO 或带本地路径的视频对象。")
-            return _extract_path_frame(upstream_path, frame_index)
-        return _extract_path_frame(_video_path(video), frame_index)
+            image, selected, info = _extract_path_frame(upstream_path, frame_index)
+            return _execution_result(
+                (image, selected),
+                info,
+                _safe_preview_locator(video_input),
+            )
+        image, selected, info = _extract_path_frame(_video_path(video), frame_index)
+        return _execution_result((image, selected), info)

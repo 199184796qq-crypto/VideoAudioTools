@@ -39,6 +39,18 @@ app.registerExtension({
         const originalConfigure = nodeType.prototype.onConfigure;
         const originalSerialize = nodeType.prototype.onSerialize;
         const originalRemoved = nodeType.prototype.onRemoved;
+        const originalExecuted = nodeType.prototype.onExecuted;
+        const originalConnectionsChange = nodeType.prototype.onConnectionsChange;
+
+        nodeType.prototype.onExecuted = function (message) {
+            originalExecuted?.apply(this, arguments);
+            this.__vfpHandleExecuted?.(message);
+        };
+
+        nodeType.prototype.onConnectionsChange = function () {
+            originalConnectionsChange?.apply(this, arguments);
+            this.__vfpHandleConnectionsChange?.();
+        };
 
         nodeType.prototype.onConfigure = function () {
             const saved = arguments[0];
@@ -186,6 +198,23 @@ app.registerExtension({
             let selectedFrame = 0;
             let infoVersion = 0;
             let disposed = false;
+
+            const hasUpstreamVideo = () => {
+                const input = node.inputs?.find((item) => item.name === "video_input");
+                return input?.link != null;
+            };
+
+            const clearVideoInfo = (message) => {
+                ++infoVersion;
+                fps = 0;
+                frameCount = 0;
+                selectedFrame = 0;
+                slider.disabled = true;
+                slider.max = "0";
+                slider.value = "0";
+                status.textContent = message;
+                node.setDirtyCanvas?.(true, true);
+            };
 
             const moveSystemPreviewAboveControls = () => {
                 if (!systemPreviewWidget || !node.widgets) return;
@@ -411,6 +440,10 @@ app.registerExtension({
             if (systemPreviewWidget) watchSystemPreview(systemPreviewWidget);
 
             const loadVideoInfo = async (filename) => {
+                if (hasUpstreamVideo()) {
+                    clearVideoInfo("已连接上游视频，请运行工作流刷新预览");
+                    return;
+                }
                 const version = ++infoVersion;
                 const name = String(filename ?? "").trim();
                 fps = 0;
@@ -444,6 +477,53 @@ app.registerExtension({
                     console.error("VideoFramePicker: failed to read video info", error);
                     status.textContent = error?.message || "视频读取失败";
                 }
+            };
+
+            node.__vfpHandleExecuted = (message) => {
+                const payload = Array.isArray(message?.video_frame_picker)
+                    ? message.video_frame_picker[0]
+                    : message?.video_frame_picker;
+                if (!payload) return;
+
+                const nextFps = Number(payload.fps);
+                const nextFrameCount = Number(payload.frame_count);
+                if (!(nextFps > 0) || !(nextFrameCount > 0)) {
+                    clearVideoInfo("上游视频信息读取失败");
+                    return;
+                }
+
+                ++infoVersion;
+                fps = nextFps;
+                frameCount = Math.round(nextFrameCount);
+                selectedFrame = clampFrame(payload.selected_frame);
+                slider.max = String(frameCount - 1);
+                slider.disabled = false;
+                const keepLastFrame = Number(frameWidget?.value) === -1;
+                selectFrame(keepLastFrame ? -1 : selectedFrame, false);
+
+                // The built-in handler creates/replaces the system video preview
+                // from the backend's `videos` result. Rebind after that DOM update.
+                defer(() => {
+                    bindSystemVideo();
+                    selectFrame(keepLastFrame ? -1 : selectedFrame, true);
+                });
+            };
+
+            node.__vfpHandleConnectionsChange = () => {
+                defer(() => {
+                    if (disposed) return;
+                    if (hasUpstreamVideo()) {
+                        clearVideoInfo("已连接上游视频，请运行工作流刷新预览");
+                    } else {
+                        // Re-run the native upload-widget callback as well, so the
+                        // old upstream result is replaced by the selected local video.
+                        if (typeof videoWidget?.callback === "function") {
+                            videoWidget.callback(videoWidget.value);
+                        } else {
+                            loadVideoInfo(videoWidget?.value);
+                        }
+                    }
+                });
             };
 
             slider.addEventListener("input", () => selectFrame(slider.value, true));
@@ -498,11 +578,19 @@ app.registerExtension({
                 containerObserver?.disconnect();
                 resizeDrag = null;
                 node.addDOMWidget = originalAddDOMWidget;
+                delete node.__vfpHandleExecuted;
+                delete node.__vfpHandleConnectionsChange;
                 node.__vfpInstalled = false;
             };
 
             defer(fitCompact);
-            setTimeout(() => loadVideoInfo(videoWidget?.value), 0);
+            setTimeout(() => {
+                if (hasUpstreamVideo()) {
+                    clearVideoInfo("已连接上游视频，请运行工作流刷新预览");
+                } else {
+                    loadVideoInfo(videoWidget?.value);
+                }
+            }, 0);
         };
     },
 });
