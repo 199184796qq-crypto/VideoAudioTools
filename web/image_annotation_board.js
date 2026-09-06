@@ -382,16 +382,48 @@ function install(node) {
   // Replace the native upload callback, which otherwise adds another thumbnail.
   imageWidget.callback=reload;
   upload.onclick=()=>picker.click();
-  picker.onchange=async()=>{
-    const file=picker.files?.[0];if(!file)return;upload.disabled=true;status.textContent="正在上传图片…";
+  const uploadOverlay=document.createElement("div");
+  uploadOverlay.style.cssText="position:absolute;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:#050a10aa;";
+  const progressBox=document.createElement("div");
+  progressBox.style.cssText="width:65%;max-width:360px;padding:20px;border-radius:8px;background:#172433;color:#edf4fa;text-align:center;";
+  const progressText=document.createElement("div"),progressBar=document.createElement("progress");
+  progressText.style.cssText="margin-bottom:12px;overflow-wrap:anywhere;";
+  progressBar.max=100;progressBar.style.cssText="width:100%;height:16px;accent-color:#45c6ee;";
+  progressBox.append(progressText,progressBar);uploadOverlay.append(progressBox);viewport.append(uploadOverlay);
+  let uploadRequest=null;
+  const uploadFile=async(file)=>{
+    if(!file||upload.disabled||disposed)return;
+    if(!file.type.startsWith("image/")&&!/\.(png|jpe?g|webp|gif|bmp|tiff?|avif)$/i.test(file.name)){status.textContent="请拖入图片文件。";return;}
+    upload.disabled=true;progressBar.value=0;progressText.textContent="正在上传图片：0%";
+    uploadOverlay.style.display="flex";status.textContent=`正在上传：${file.name}`;
     try{
       const form=new FormData();form.append("image",file,file.name);form.append("type","input");
-      const res=await fetch(api.apiURL("/upload/image"),{method:"POST",body:form});if(!res.ok)throw new Error(`上传失败 (${res.status})`);
-      const saved=await res.json(),value=saved.subfolder?`${saved.subfolder}/${saved.name}`:saved.name;
+      const saved=await new Promise((resolve,reject)=>{
+        const request=new XMLHttpRequest();uploadRequest=request;
+        request.open("POST",api.apiURL("/upload/image"));request.responseType="json";
+        request.upload.onprogress=e=>{
+          if(e.lengthComputable){const percent=Math.round(e.loaded/e.total*100);progressBar.value=percent;progressText.textContent=percent===100?"上传完成，正在处理…":`正在上传图片：${percent}%`;}
+          else{progressBar.removeAttribute("value");progressText.textContent="正在上传图片…";}
+        };
+        request.onload=()=>request.status>=200&&request.status<300&&request.response?.name?resolve(request.response):reject(new Error(`上传失败 (${request.status})`));
+        request.onerror=()=>reject(new Error("上传失败，请检查连接后重试。"));
+        request.onabort=()=>reject(new Error("上传已取消。"));request.send(form);
+      });
+      if(disposed)return;
+      const value=saved.subfolder?`${saved.subfolder}/${saved.name}`:saved.name;
       if(Array.isArray(imageWidget.options?.values)&&!imageWidget.options.values.includes(value))imageWidget.options.values.push(value);
       imageWidget.value=value;items=[];sync();reload();status.textContent=`已载入：${saved.name} · 滚轮缩放，中键平移`;
-    }catch(error){status.textContent=error.message;}finally{upload.disabled=false;picker.value="";}
+    }catch(error){if(!disposed)status.textContent=error.message;}finally{uploadRequest=null;uploadOverlay.style.display="none";upload.disabled=false;picker.value="";}
   };
+  picker.onchange=()=>uploadFile(picker.files?.[0]);
+  for(const type of ["dragenter","dragover","drop"]){
+    panel.addEventListener(type,e=>{
+      if(!Array.from(e.dataTransfer?.types||[]).includes("Files"))return;
+      e.preventDefault();e.stopPropagation();
+      if(type==="drop")uploadFile(e.dataTransfer.files?.[0]);
+      else e.dataTransfer.dropEffect=upload.disabled?"none":"copy";
+    });
+  }
   let pending=false;
   const layout=()=>{
     if(pending||disposed)return;pending=true;
@@ -403,7 +435,7 @@ function install(node) {
   };
   const observer=new ResizeObserver(layout);observer.observe(bar);observer.observe(canvas);observer.observe(status);
   const previousRemoved=node.onRemoved;
-  node.onRemoved=function(...args){disposed=true;observer.disconnect();return previousRemoved?.apply(this,args);};
+  node.onRemoved=function(...args){disposed=true;uploadRequest?.abort();palette.remove();observer.disconnect();return previousRemoved?.apply(this,args);};
   node._annotationEditor={reload};node.min_width=620;node.setSize([Math.max(620,node.size[0]),600]);reload();layout();
 }
 
