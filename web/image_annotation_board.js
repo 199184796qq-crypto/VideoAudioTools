@@ -78,22 +78,109 @@ function install(node) {
     input.type = "checkbox"; label.append(input, text); return input;
   };
   const upload = control("button", "上传图片");
-  const color = control("input"); color.type = "color"; color.value = "#ff3333"; color.style.width = "38px";
+  const color = control("button", "●"); color.title = "选择标注颜色"; color.style.cssText += "width:42px;font-size:20px;padding:0;color:#ff3333;";
+  const palette = document.createElement("div");
+  palette.style.cssText="position:fixed;z-index:10000;display:none;flex-direction:column;gap:5px;padding:7px;background:#171b22;border:1px solid #687585;border-radius:5px;box-shadow:0 3px 12px #000b;";
+  const colors=["#ff3333","#ffd21f","#ff8c1a","#ff4f81","#9b5cff","#398cff","#ffffff","#35d07f"];
+  let selectedColor="#ff3333";
+  for(const value of colors){const swatch=document.createElement("button");swatch.textContent="●";swatch.title=value;swatch.style.cssText=`width:30px;height:28px;padding:0;border:0;background:transparent;color:${value};font-size:21px;cursor:pointer;`;swatch.onclick=()=>{selectedColor=value;color.style.color=value;palette.style.display="none";};palette.append(swatch);}
+  color.onclick=()=>{const r=color.getBoundingClientRect();palette.style.left=`${r.left}px`;palette.style.top=`${r.bottom+4}px`;palette.style.display=palette.style.display==="flex"?"none":"flex";};
+  document.body.appendChild(palette);
   const fill = checkbox("填充"); fill.checked = true;
   const arrow = checkbox("末端箭头");
   const lineStyle = control("select"); lineStyle.title = "线条样式";
   lineStyle.add(new Option("实线", "solid"));
   lineStyle.add(new Option("虚线", "dashed"));
   const tool = control("select");
-  for (const [v,t] of Object.entries({rect:"矩形",square:"正方形",curve:"曲线",line:"直线",polyline:"多点线",label:"标签"})) tool.add(new Option(t,v));
-  const widthLabel = control("label", "粗细 ");
-  const strokeWidth = document.createElement("input"); strokeWidth.type = "number";
-  strokeWidth.min = "1"; strokeWidth.max = "200"; strokeWidth.value = "4"; strokeWidth.style.cssText = "width:48px;background:#111a25;color:white;border:0;";
+  const toolEntries=Object.entries({rect:"矩形",square:"正方形",curve:"曲线",line:"直线",polyline:"多点线",label:"标签"});
+  for (const [v,t] of toolEntries) tool.add(new Option(t,v));
+  tool.style.display="none";
+  const toolButtons=document.createElement("span");toolButtons.style.cssText="display:flex;gap:4px;flex:0 0 auto;";
+  const refreshTools=()=>toolButtons.querySelectorAll("button").forEach(b=>{const on=b.dataset.tool===tool.value;b.style.background=on?"#19708a":"#202b38";b.style.color=on?"#e9ffff":"#aab6c2";b.style.boxShadow=on?"inset 0 2px 5px #0008":"none";});
+  for(const [v,t] of toolEntries){const b=document.createElement("button");b.textContent=t;b.dataset.tool=v;b.style.cssText="box-sizing:border-box;flex:0 0 auto;white-space:nowrap;height:28px;border:1px solid #536477;border-radius:4px;background:#202b38;color:#aab6c2;font:12px system-ui;padding:3px 6px;cursor:pointer;";b.onclick=()=>{tool.value=v;commit();refreshTools();};toolButtons.append(b);}
+  bar.append(toolButtons);refreshTools();
+  const widthLabel = control("label");
+  widthLabel.style.cssText += "display:inline-flex;align-items:center;gap:6px;background:transparent;border:0;padding:3px;";
+  const strokeIcon=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  strokeIcon.setAttribute("viewBox","0 0 24 24");strokeIcon.setAttribute("width","20");strokeIcon.setAttribute("height","20");strokeIcon.setAttribute("aria-hidden","true");
+  const strokePath=document.createElementNS("http://www.w3.org/2000/svg","path");
+  strokePath.setAttribute("d","M3 10 C14 -2 17 3 8 12 S4 22 14 12 S22 10 16 19");
+  strokePath.setAttribute("fill","none");strokePath.setAttribute("stroke","#e1e5ec");strokePath.setAttribute("stroke-width","1.6");strokePath.setAttribute("stroke-linecap","round");
+  strokeIcon.append(strokePath);widthLabel.append(strokeIcon);
+  const strokeWidth = document.createElement("input"); strokeWidth.type = "range";
+  strokeWidth.min = "1"; strokeWidth.max = "200"; strokeWidth.step="1";
+  strokeWidth.value = "4"; strokeWidth.style.cssText = "width:90px;height:18px;margin:0;accent-color:#d8edf7;cursor:pointer;";
+  strokeWidth.setAttribute("aria-label","线条粗细");
+  strokeWidth.oninput=()=>{widthLabel.title=`线条粗细：${strokeWidth.value} 像素`;strokeWidth.setAttribute("aria-valuetext",`${strokeWidth.value} 像素`);};
+  strokeWidth.oninput();
   widthLabel.appendChild(strokeWidth);
   const label = control("input"); label.value = "A"; label.title = "标签文字"; label.style.width = "60px";
-  const finish = control("button", "完成折线");
+  const labelGroup=document.createElement("span");
+  labelGroup.style.cssText="display:inline-flex;align-items:center;gap:3px;flex:0 0 auto;";
+  const labelTool=toolButtons.querySelector('[data-tool="label"]');
+  toolButtons.append(labelGroup);
+  labelGroup.append(labelTool,label);
+  label.placeholder="输入标签";label.setAttribute("aria-label","标签文字，可自由输入");
+  const labelChoices=document.createElement("select");
+  labelChoices.title="选择 A–Z";labelChoices.setAttribute("aria-label","选择标签 A–Z");
+  labelChoices.style.cssText="height:28px;width:44px;flex:0 0 auto;border:1px solid #536477;border-radius:4px;background:#202b38;color:#edf4fa;font:12px system-ui;";
+  labelChoices.add(new Option("—",""));
+  for(let code=65;code<=90;code++){const letter=String.fromCharCode(code);labelChoices.add(new Option(letter,letter));}
+  labelChoices.value="A";
+  labelChoices.onchange=()=>{if(labelChoices.value)label.value=labelChoices.value;};
+  label.oninput=()=>{labelChoices.value=/^[A-Z]$/.test(label.value)?label.value:"";};
+  labelGroup.append(labelChoices);
+  const fontLabel=document.createElement("label");
+  fontLabel.textContent="字号 ";fontLabel.style.whiteSpace="nowrap";
+  const fontSize=document.createElement("input");
+  fontSize.type="number";fontSize.min="1";fontSize.max="512";fontSize.step="1";
+  fontSize.value=String(clamp(Math.round(Number(node.properties?.annotationFontSize)||22),1,512));
+  fontSize.title="标签字号（原图像素）";fontSize.setAttribute("aria-label","标签字号");
+  fontSize.style.cssText="box-sizing:border-box;width:58px;height:28px;border:1px solid #536477;border-radius:4px;background:#202b38;color:#edf4fa;font:12px system-ui;padding:3px;";
+  fontSize.onchange=()=>{fontSize.value=String(clamp(Math.round(Number(fontSize.value)||22),1,512));node.properties??={};node.properties.annotationFontSize=Number(fontSize.value);};
+  fontLabel.append(fontSize);labelGroup.append(fontLabel);
+  const backgroundLabel=document.createElement("label"),backgroundToggle=document.createElement("input");
+  backgroundToggle.type="checkbox";backgroundLabel.append(backgroundToggle,"背景");
+  const labelThemes=[
+    ["黑底白字","#ffffff","#111111"],["白底黑字","#111111","#ffffff"],
+    ["红底白字","#ffffff","#c62828"],["蓝底白字","#ffffff","#1565c0"],
+    ["绿底白字","#ffffff","#256b39"],["紫底白字","#ffffff","#6a1b9a"],
+    ["黄底黑字","#111111","#ffdf32"],["橙底黑字","#111111","#ff9c32"],
+    ["粉底黑字","#111111","#ffafce"],["青底黑字","#111111","#62e3e3"]
+  ];
+  const backgroundTheme=document.createElement("select");
+  backgroundTheme.style.cssText="height:28px;border:1px solid #536477;border-radius:4px;font:12px system-ui;";
+  labelThemes.forEach(([name,foreground,background],i)=>{
+    const option=new Option(name,String(i));
+    option.style.color=foreground;
+    option.style.backgroundColor=background;
+    backgroundTheme.add(option);
+  });
+  backgroundToggle.checked=node.properties?.annotationLabelBackground===true;
+  backgroundTheme.value=String(clamp(Number(node.properties?.annotationLabelTheme)||0,0,9));
+  const updateBackground=()=>{
+    const theme=labelThemes[Number(backgroundTheme.value)];
+    backgroundTheme.disabled=!backgroundToggle.checked;
+    backgroundTheme.style.color=theme[1];backgroundTheme.style.background=theme[2];
+    node.properties??={};node.properties.annotationLabelBackground=backgroundToggle.checked;
+    node.properties.annotationLabelTheme=Number(backgroundTheme.value);
+  };
+  backgroundToggle.onchange=backgroundTheme.onchange=updateBackground;
+  labelGroup.append(backgroundLabel,backgroundTheme);updateBackground();
   const undo = control("button", "撤销");
   const clear = control("button", "清空");
+  for(const [button,title,path] of [
+    [undo,"撤销","M9 5 4 10l5 5 M4 10h10a6 6 0 0 1 0 12"],
+    [clear,"清空","M3 6h18 M9 6V3h6v3 M5 6l1 15h12l1-15 M10 10v7 M14 10v7"]
+  ]){
+    button.textContent="";button.title=title;button.setAttribute("aria-label",title);
+    button.style.cssText+="width:30px;padding:4px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;";
+    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("width","19");svg.setAttribute("height","19");svg.setAttribute("aria-hidden","true");
+    const shape=document.createElementNS("http://www.w3.org/2000/svg","path");
+    shape.setAttribute("d",path);shape.setAttribute("fill","none");shape.setAttribute("stroke","currentColor");shape.setAttribute("stroke-width","1.8");shape.setAttribute("stroke-linecap","round");shape.setAttribute("stroke-linejoin","round");
+    svg.append(shape);button.append(svg);
+  }
   const fit = control("button", "适合画布");
   const picker = document.createElement("input"); picker.type = "file"; picker.accept = "image/*"; picker.hidden = true;
   const canvas = document.createElement("canvas");
@@ -109,7 +196,18 @@ function install(node) {
   const mini=document.createElement("canvas");mini.width=180;mini.height=110;
   mini.style.cssText="display:block;width:180px;height:110px;margin-top:4px;cursor:grab;touch-action:none;";
   let folded=!!node.properties?.annotationNavigatorFolded;
-  const fold=()=>{mini.style.display=folded?"none":"block";toggle.textContent=folded?"展开漫游图":"收起漫游图";};
+  const foldIcon=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  foldIcon.setAttribute("viewBox","0 0 24 24");foldIcon.setAttribute("width","18");foldIcon.setAttribute("height","18");foldIcon.setAttribute("aria-hidden","true");
+  const foldPath=document.createElementNS("http://www.w3.org/2000/svg","path");
+  foldPath.setAttribute("fill","none");foldPath.setAttribute("stroke","currentColor");foldPath.setAttribute("stroke-width","1.8");foldPath.setAttribute("stroke-linecap","round");foldPath.setAttribute("stroke-linejoin","round");
+  foldIcon.append(foldPath);toggle.append(foldIcon);
+  toggle.style.cssText+="width:28px;height:28px;padding:5px;";
+  const fold=()=>{
+    mini.style.display=folded?"none":"block";
+    const title=folded?"展开漫游图":"收起漫游图";
+    toggle.title=title;toggle.setAttribute("aria-label",title);toggle.setAttribute("aria-expanded",String(!folded));
+    foldPath.setAttribute("d",folded?"M9 3H3v6 M3 3l7 7 M15 21h6v-6 M21 21l-7-7":"M3 9h6V3 M9 9 3 3 M21 15h-6v6 M15 15l6 6");
+  };
   toggle.onclick=()=>{folded=!folded;node.properties??={};node.properties.annotationNavigatorFolded=folded;fold();draw();};
   fold();navigator.append(toggle,mini);viewport.append(canvas,navigator);
   panel.append(bar, viewport, status, picker);
@@ -150,7 +248,15 @@ function install(node) {
       if(a===active)c.setLineDash([6/g.scale,4/g.scale]);
       else if(a.line_style==="dashed")c.setLineDash([a.width*4,a.width*3]);
       if(a.kind==="label"){
-        c.font=`${a.font_size||22}px sans-serif`;c.textBaseline="top";c.fillText(a.text,...pts[0]);
+        const size=a.font_size||22;
+        c.font=`${size}px sans-serif`;c.textBaseline="top";
+        if(a.background_color){
+          const padding=Math.max(3,Math.round(size*.2)),[x,y]=pts[0];
+          c.fillStyle=a.background_color;
+          c.fillRect(x-padding,y-padding,c.measureText(a.text).width+padding*2,size+padding*2);
+          c.fillStyle=a.color;
+        }
+        c.fillText(a.text,...pts[0]);
       }else if(["rect","square"].includes(a.kind)&&pts.length>1){
         const [x,y]=pts[0],[x2,y2]=pts.at(-1);
         if(a.fill){c.save();if(a===active)c.globalAlpha=.3;c.fillRect(x,y,x2-x,y2-y);c.restore();}
@@ -200,7 +306,7 @@ function install(node) {
   const sync = () => {dataWidget.value=JSON.stringify(items);dataWidget.callback?.(dataWidget.value);clearPreview();node.graph?.setDirtyCanvas?.(true,true);draw();};
   const commit = () => {
     if(active&&(active.kind==="label"||active.points.length>1)){
-      if(["curve","polyline"].includes(active.kind)){active.points=smoothPoints(active.points,image.naturalWidth,image.naturalHeight);active.smoothed=true;}
+      if(active.kind==="curve"){active.points=smoothPoints(active.points,image.naturalWidth,image.naturalHeight);active.smoothed=true;}
       items.push(active);
     }
     active=null;hover=null;sync();
@@ -221,8 +327,11 @@ function install(node) {
       if(e.detail<2)active.points.push(p);
       hover=null;draw();return;
     }
-    active={kind:tool.value,color:color.value,fill:fill.checked,arrow:arrow.checked&&lineKinds.has(tool.value),line_style:lineKinds.has(tool.value)?lineStyle.value:"solid",width:clamp(Number(strokeWidth.value)||4,1,200),font_size:22,text:label.value||"A",points:[p]};
-    if(active.kind==="label"){commit();return;}
+    active={kind:tool.value,color:selectedColor,fill:fill.checked,arrow:arrow.checked&&lineKinds.has(tool.value),line_style:lineKinds.has(tool.value)?lineStyle.value:"solid",width:clamp(Number(strokeWidth.value)||4,1,200),font_size:clamp(Math.round(Number(fontSize.value)||22),1,512),text:label.value||"A",points:[p]};
+    if(active.kind==="label"){
+      if(backgroundToggle.checked){const theme=labelThemes[Number(backgroundTheme.value)];active.color=theme[1];active.background_color=theme[2];}
+      commit();return;
+    }
     if(active.kind!=="polyline"){pointer=e.pointerId;canvas.setPointerCapture(pointer);}
     draw();
   };
@@ -256,7 +365,7 @@ function install(node) {
     const next=geometry();offsetX=mx-nx*next.scale-(next.w-image.naturalWidth*next.scale)/2;offsetY=my-ny*next.scale-(next.h-image.naturalHeight*next.scale)/2;draw();
   },{passive:false});
   panel.onkeydown=e=>{if(e.key==="Escape"){active=null;hover=null;pointer=null;draw();}else if(e.key==="Enter"&&e.target===panel)commit();};
-  finish.onclick=commit;tool.onchange=commit;
+  tool.onchange=()=>{commit();refreshTools();};
   undo.onclick=()=>{if(active)active=null;else items.pop();hover=null;sync();};
   clear.onclick=()=>{items=[];active=null;hover=null;sync();};
   fit.onclick=()=>{zoom=1;offsetX=0;offsetY=0;draw();};

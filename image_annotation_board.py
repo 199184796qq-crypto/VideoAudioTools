@@ -83,6 +83,13 @@ class ImageAnnotationBoard:
                         painter.polygon([end, *wings], fill=color)
             elif kind == "label" and xy:
                 font = ImageFont.load_default(size=max(1, int(item.get("font_size", 22))))
+                if item.get("background_color"):
+                    size = max(1, int(item.get("font_size", 22)))
+                    padding = max(3, round(size * .2))
+                    bounds = painter.textbbox(xy[0], str(item.get("text", "A")), font=font, anchor="lt")
+                    painter.rectangle((xy[0][0]-padding, xy[0][1]-padding,
+                                       bounds[2]+padding, max(bounds[3], xy[0][1]+size)+padding),
+                                      fill=item["background_color"])
                 painter.text(xy[0], str(item.get("text", "A")), fill=color, font=font, anchor="lt")
         array = torch.from_numpy(np.asarray(canvas).astype(np.float32) / 255.0)[None]
         return (array, json.dumps(items, ensure_ascii=False, separators=(",", ":")))
