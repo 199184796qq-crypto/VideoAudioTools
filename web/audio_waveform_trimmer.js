@@ -95,6 +95,8 @@ function installWaveform(node) {
     dropZone.append(dropLabel, uploadButton, filePicker);
 
     const canvas = document.createElement("canvas");
+    const ruler = document.createElement("canvas");
+    ruler.style.cssText = "display:block;width:100%;height:30px;background:#07111e;";
     canvas.style.cssText = "display:block;width:100%;height:130px;border-radius:5px;background:#07111e;cursor:crosshair;touch-action:none;";
 
     const status = document.createElement("div");
@@ -135,7 +137,13 @@ function installWaveform(node) {
     const keepBeforeButton = makeButton("只保留前面");
     const keepAfterButton = makeButton("只保留后面");
     const keepSelectionButton = makeButton("保留中间选区");
-    tools.append(zoomOut, zoomIn, timeInput, seekButton, splitButton, keepBeforeButton, keepAfterButton, keepSelectionButton);
+    const waveformMode = document.createElement("select");
+    waveformMode.title = "编辑波形显示方式";
+    waveformMode.style.cssText = "padding:3px 7px;border:1px solid var(--border-color);border-radius:5px;background:var(--comfy-input-bg);color:var(--input-text);";
+    waveformMode.add(new Option("完整波形", "full"));
+    waveformMode.add(new Option("半波形", "half"));
+    waveformMode.value = node.properties.audioWaveformMode === "half" ? "half" : "full";
+    tools.append(zoomOut, zoomIn, timeInput, seekButton, waveformMode, splitButton, keepBeforeButton, keepAfterButton, keepSelectionButton);
     const operationButtons = [
         [splitButton, "切分为前后两段"], [keepBeforeButton, "只保留前段"],
         [keepAfterButton, "只保留后段"], [keepSelectionButton, "只保留中间选区"],
@@ -192,7 +200,7 @@ function installWaveform(node) {
     const regionStart = makeRegionInput("起始（秒） ");
     const regionEnd = makeRegionInput("结束（秒） ");
     const regionEnabled = () => regionToggle.checked;
-    panel.append(header, dropZone, player, overview, regionTools, canvas, status, navigation, tools);
+    panel.append(header, dropZone, player, overview, regionTools, canvas, ruler, status, navigation, tools);
     for (const child of panel.children) child.style.flexShrink = "0";
     let contentHeight = 340;
     const widgetHeight = () => contentHeight + WIDGET_MARGIN * 2;
@@ -211,6 +219,7 @@ function installWaveform(node) {
         envelope: null,
         decoding: false,
         sourceValue: null,
+        waveformMode: waveformMode.value,
     };
 
     const isOpen = () => node.properties.audioWaveformOpen !== false;
@@ -281,9 +290,40 @@ function installWaveform(node) {
         const x = clamp(state.cursor / state.duration * width, dpr, width - dpr);
         ctx.strokeStyle = "#fff"; ctx.lineWidth = 2 * dpr; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
     };
+    const drawRuler = () => {
+        const w = ruler.clientWidth, h = 30, dpr = window.devicePixelRatio || 1;
+        ruler.width = Math.max(1, Math.round(w * dpr)); ruler.height = h * dpr;
+        const ctx = ruler.getContext("2d"); ctx.scale(dpr, dpr);
+        const { start, span } = currentView();
+        if (!(span > 0) || !w) return;
+        // Keep labels readable, subdividing the time scale as the view zooms in.
+        const target = span * 85 / w;
+        const power = 10 ** Math.floor(Math.log10(target));
+        const major = [1, 2, 5, 10].map(n => n * power).find(n => n >= target);
+        const minor = major / 5;
+        const decimals = Math.max(0, Math.min(6, -Math.floor(Math.log10(major))));
+        ctx.font = "11px sans-serif"; ctx.fillStyle = "#b8c9da";
+        ctx.strokeStyle = "#657b90"; ctx.lineWidth = 1;
+        for (let i = Math.ceil(start / minor - 1e-8); i * minor <= start + span + 1e-8; i++) {
+            const time = i * minor, x = (time - start) / span * w, isMajor = i % 5 === 0;
+            ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, isMajor ? 10 : 5); ctx.stroke();
+            if (isMajor) {
+                const rounded = Number(time.toFixed(decimals));
+                const minutes = Math.floor(rounded / 60);
+                const seconds = (rounded - minutes * 60).toFixed(decimals).padStart(decimals ? decimals + 3 : 2, "0");
+                const label = `${minutes}:${seconds}`, tw = ctx.measureText(label).width;
+                ctx.fillText(label, clamp(x - tw / 2, 2, Math.max(2, w - tw - 2)), 24);
+            }
+        }
+        const x = (state.cursor - start) / span * w;
+        if (x >= 0 && x <= w) {
+            ctx.strokeStyle = "#ffbe45"; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 10); ctx.stroke();
+        }
+    };
     const draw = () => {
         if (!isOpen()) return;
         drawOverview();
+        drawRuler();
         const rect = canvas.getBoundingClientRect();
         const dpr = window.devicePixelRatio || 1;
         const width = Math.max(1, Math.round(rect.width * dpr));
@@ -314,8 +354,14 @@ function installWaveform(node) {
                     maximum = Math.max(maximum, state.envelope[bin * 2 + 1]);
                 }
                 const x = column + .5;
-                context.moveTo(x, height * (0.5 - maximum * 0.45));
-                context.lineTo(x, height * (0.5 - minimum * 0.45));
+                if (state.waveformMode === "half") {
+                    // Half mode uses the centre line as a baseline and keeps only peaks above it.
+                    context.moveTo(x, height * 0.88);
+                    context.lineTo(x, height * (0.88 - Math.max(0, maximum) * 0.76));
+                } else {
+                    context.moveTo(x, height * (0.5 - maximum * 0.45));
+                    context.lineTo(x, height * (0.5 - minimum * 0.45));
+                }
             }
             context.stroke();
         } else {
@@ -413,12 +459,18 @@ function installWaveform(node) {
         dropZone.style.display = open ? "flex" : "none";
         player.style.display = open ? "block" : "none";
         canvas.style.display = open ? "block" : "none";
+        ruler.style.display = open ? "block" : "none";
         status.style.display = open ? "flex" : "none";
         tools.style.display = open ? "flex" : "none";
         toggle.textContent = open ? "收起波形" : "展开波形";
         resizeNode();
         if (open) requestAnimationFrame(draw);
     };
+    waveformMode.addEventListener("change", () => {
+        state.waveformMode = waveformMode.value;
+        node.properties.audioWaveformMode = state.waveformMode;
+        draw();
+    });
     const loadSelectedAudio = async () => {
         const value = fileWidget.value;
         if (!value || value === state.sourceValue) return;
@@ -470,9 +522,26 @@ function installWaveform(node) {
             // ComfyUI 的通用上传端点使用 image 字段名，但可以保存任意文件类型。
             formData.append("image", file, file.name);
             formData.append("type", "input");
-            const response = await fetch(api.apiURL("/upload/image"), { method: "POST", body: formData });
-            if (!response.ok) throw new Error(`上传失败 (${response.status})`);
-            const saved = await response.json();
+            const saved = await new Promise((resolve, reject) => {
+                const request = new XMLHttpRequest();
+                request.open("POST", api.apiURL("/upload/image"));
+                request.upload.onprogress = (event) => {
+                    if (!event.lengthComputable) return;
+                    const percent = Math.round(event.loaded / event.total * 100);
+                    const loaded = (event.loaded / 1048576).toFixed(1);
+                    const total = (event.total / 1048576).toFixed(1);
+                    dropLabel.textContent = `正在上传：${file.name} · ${percent}%（${loaded}/${total} MB）`;
+                };
+                request.onerror = () => reject(new Error("网络连接失败"));
+                request.onload = () => {
+                    if (request.status < 200 || request.status >= 300) reject(new Error(`上传失败 (${request.status})`));
+                    else {
+                        try { resolve(JSON.parse(request.responseText)); }
+                        catch (_) { reject(new Error("服务器返回了无效结果")); }
+                    }
+                };
+                request.send(formData);
+            });
             const value = saved.subfolder ? `${saved.subfolder}/${saved.name}` : saved.name;
             const values = fileWidget.options?.values;
             if (Array.isArray(values) && !values.includes(value)) values.push(value);
@@ -682,11 +751,13 @@ function installWaveform(node) {
         overview.releasePointerCapture?.(event.pointerId);
     });
     canvas.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && (event.ctrlKey || regionEnabled())) { event.preventDefault(); event.stopPropagation(); }
+        if (event.button === 1) { event.preventDefault(); event.stopPropagation(); }
     });
     canvas.addEventListener("pointerdown", (event) => {
         if (!state.duration || activePointerId !== null) return;
-        if (event.button === 1 && event.ctrlKey) {
+        const pointerTime = event.button === 1 ? waveformTimeAtPointer(event) : 0;
+        const insideSelection = regionEnabled() && pointerTime >= state.selectionStart && pointerTime <= state.selectionEnd;
+        if (event.button === 1 && (event.ctrlKey || (state.zoom > 1 && !insideSelection))) {
             event.preventDefault(); event.stopPropagation();
             const view = currentView();
             activePointerId = event.pointerId;
